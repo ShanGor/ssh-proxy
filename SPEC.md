@@ -32,6 +32,7 @@
 | no_proxy 支持 | 支持跳过代理的目标地址配置 | P1 |
 | 路由模式 | 支持 global / rules / direct 三种路由模式 | P1 |
 | 运行时控制 API | 通过本地 HTTP API 动态切换路由模式 | P1 |
+| GFWList 导入 | 从 GFWList 文件导入规则到 tunnel_rules | P2 |
 
 ### 2.2 稳定性需求
 
@@ -97,9 +98,10 @@
 ```
 ssh-proxy/
 ├── src/
-│   ├── main.rs           # 入口，配置解析，启动 Control API
+│   ├── main.rs           # 入口，配置解析，启动 Control API，import 子命令
 │   ├── config.rs         # 配置结构定义，ProxyMode，ControlConfig，规则解析
 │   ├── control.rs        # 轻量级 HTTP 控制 API（GET/POST /mode）
+│   ├── gfwlist.rs        # GFWList 解析器，转换为 tunnel_rules 格式
 │   ├── ssh/
 │   │   ├── mod.rs
 │   │   └── connection.rs # SSH 连接管理，Channel 封装
@@ -295,6 +297,10 @@ bind = "127.0.0.1:9090"
 
 ```
 ssh-proxy [OPTIONS]
+ssh-proxy import -c <FILE> --gfw <FILE>
+
+Commands:
+  import    从 GFWList 文件导入规则到配置文件的 tunnel_rules
 
 Options:
   -c, --config <FILE>  配置文件路径
@@ -304,6 +310,10 @@ Options:
   --socks5-port <PORT> SOCKS5 代理端口 [default: 1080]
   --http-port <PORT>   HTTP 代理端口 [default: 8080]
   -h, --help           显示帮助信息
+
+Import Options:
+  -c, --config <FILE>  要更新的配置文件路径（必需）
+  --gfw <FILE>         GFWList 文件路径（UTF-16 LE 编码的 .txt 文件）
 ```
 
 ### 4.5 路由模式
@@ -413,6 +423,45 @@ example.com          ❌ 不匹配，走代理
 4. **端口**：no_proxy 规则不区分端口，仅匹配主机部分
 5. **IPv6**：支持 IPv6 地址的精确匹配和 CIDR 匹配
 
+### 4.8 GFWList 导入
+
+#### 4.8.1 概述
+
+GFWList 是一个广泛使用的被墙域名列表，采用 AutoProxy 规则格式。`ssh-proxy import` 命令可将 GFWList 文件转换为 `tunnel_rules` 格式并合并到配置文件中。
+
+#### 4.8.2 使用方法
+
+```bash
+# 从 GFWList 导入规则到配置文件
+ssh-proxy import -c config.toml --gfw gfwlist.txt
+```
+
+执行后：
+1. 解析 GFWList 文件（UTF-16 LE 编码）
+2. 转换规则格式（见下文）
+3. 与配置文件中已有的 `tunnel_rules` 合并（去重、排序）
+4. 更新配置文件，保留其他配置节和注释
+
+#### 4.8.3 规则转换逻辑
+
+| GFWList 规则 | 转换结果 | 说明 |
+|-------------|---------|------|
+| `\|\|example.com` | `*.example.com` | 域名及其所有子域名 |
+| `\|\|sub.example.com` | `*.sub.example.com` | 子域名及其下级 |
+| `\|\|cdn*.i-scmp.com` | `*.i-scmp.com` | 中间通配符折叠为父域名后缀 |
+| `\|http://host/path` | `host` | URL 规则提取主机名（精确匹配） |
+| `\|http://*.pimg.tw/` | `*.pimg.tw` | URL 中的通配符保留 |
+| `@@\|\|...` | 跳过 | 白名单规则不导入 |
+| `! 注释` | 跳过 | 注释行忽略 |
+| `/regex/` | 手动处理 | 正则规则特殊处理（仅 blogspot 一条） |
+
+#### 4.8.4 设计要点
+
+- **幂等性**：多次执行不会产生重复规则
+- **保留注释**：使用 `toml_edit` 库更新配置，保留其他节的注释
+- **合并策略**：已有规则优先，新规则追加后整体排序
+- **编码支持**：自动处理 UTF-16 LE 编码（GFWList 标准格式）
+
 ---
 
 ## 5. 错误处理
@@ -469,6 +518,7 @@ Client                    ssh-proxy                    Target Server
 | clap | 4.x | 命令行参数 |
 | serde | 1.x | 配置序列化 |
 | toml | 0.8 | 配置文件解析 |
+| toml_edit | 0.22 | 配置文件更新（保留注释） |
 | anyhow | 1.x | 错误处理 |
 | thiserror | 1.x | 自定义错误 |
 | url | 2.x | URL 解析 |
@@ -544,3 +594,6 @@ Client                    ssh-proxy                    Target Server
 | direct 模式下是否保持 SSH 连接？ | **是**，SSH 始终在启动时建立，以便随时切换回隧道模式 |
 | 控制 API 是否默认启用？ | **是**，默认绑定 `127.0.0.1:9090`，可在配置中禁用 |
 | 模式切换影响范围？ | **仅影响新连接**，已有连接不受影响直至自然关闭 |
+| GFWList 导入方式？ | **独立子命令** `ssh-proxy import`，不修改运行时代理逻辑 |
+| GFWList 规则转换？ | `\|\|domain` → `*.domain`，URL 规则提取主机，白名单跳过 |
+| 配置文件更新方式？ | 使用 `toml_edit` 保留注释，合并后去重排序 |

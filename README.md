@@ -14,6 +14,7 @@ It is designed for personal laptop usage, with stability and simple operation as
 - Three routing modes: `global`, `rules`, and `direct`
 - `no_proxy` rules for direct local bypass
 - Runtime mode switching via a lightweight local control API (no restart needed)
+- GFWList import command to populate `tunnel_rules` from AutoProxy-format lists
 - Configurable idle timeout and max connection duration
 
 ## How It Works
