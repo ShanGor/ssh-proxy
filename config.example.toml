@@ -1,0 +1,61 @@
+[ssh]
+host = "example.com"
+port = 22
+username = "your_username"
+# 私钥路径
+private_key = "~/.ssh/id_rsa"
+# 或使用密码
+# password = "your_password"
+
+[proxy]
+socks5_port = 1080
+http_port = 8080
+
+# Routing mode (default: "global")
+#   global - all traffic goes through the SSH tunnel, except no_proxy hosts
+#   rules  - only hosts listed in tunnel_rules go through the SSH tunnel
+#   direct - all traffic goes direct, no SSH tunnel used
+mode = "global"
+
+# no_proxy 列表，匹配的目标地址将直连，不走代理
+# 支持以下格式：
+# - 精确匹配: localhost, 127.0.0.1
+# - 后缀通配: *.aliyun.cn (匹配 foo.aliyun.cn, bar.aliyun.cn)
+# - 前缀通配: 192.168.* (匹配 192.168.1.1, 192.168.100.50)
+# - CIDR: 172.16.0.0/12 (匹配整个网段)
+no_proxy = [
+    "localhost",
+    "127.0.0.1",
+    "192.168.*",
+    "10.*",
+    "*.aliyun.cn",
+    "*.internal",
+    "172.16.0.0/12",
+]
+
+# tunnel_rules: only used when mode = "rules"
+# Hosts matching these patterns are routed through the SSH tunnel.
+# Same pattern syntax as no_proxy (exact, suffix wildcard, prefix wildcard, CIDR).
+# tunnel_rules = [
+#     "*.example.com",
+#     "api.internal",
+#     "203.0.113.0/24",
+# ]
+
+# [control] — lightweight HTTP API for runtime mode switching
+# Disabled or removed entirely means the control server won't start.
+[control]
+enabled = true
+bind = "127.0.0.1:9090"
+# Switch mode at runtime (affects new connections only):
+#   GET  /mode              -> returns current mode (plain text)
+#   POST /mode/global       -> switch to global mode
+#   POST /mode/rules        -> switch to rules mode
+#   POST /mode/direct       -> switch to direct mode
+
+[connection]
+keepalive_interval = 30      # 秒
+reconnect_base_delay = 1     # 秒
+reconnect_max_delay = 60     # 秒
+idle_timeout = 0             # 空闲超时，0 表示禁用
+max_connection_duration = 0  # 最大连接时长，0 表示无限制

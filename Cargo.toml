@@ -1,0 +1,25 @@
+[package]
+name = "ssh-proxy"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tokio = { version = "1", features = ["full", "net"] }
+russh = { version = "0.59", default-features = false, features = ["ring", "flate2", "rsa"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+toml_edit = "0.22"
+anyhow = "1"
+tokio-util = { version = "0.7", features = ["codec"] }
+bytes = "1"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "server", "tokio"] }
+shellexpand = "3"
+ipnet = "2"
+tower-service = "0.3"
+socket2 = { version = "0.6", features = ["all"] }
