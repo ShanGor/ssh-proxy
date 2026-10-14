@@ -10,10 +10,29 @@ use tokio::sync::Mutex;
 use tokio::time::{interval, sleep_until, MissedTickBehavior, Sleep};
 use tokio_util::sync::CancellationToken;
 
-#[derive(Clone, Copy, Debug, Default)]
+/// Fallback relay buffer size used when no config override is present.
+const DEFAULT_RELAY_BUFFER_SIZE: usize = 65536;
+
+#[derive(Clone, Copy, Debug)]
 pub struct TunnelPolicy {
     pub idle_timeout: Option<Duration>,
     pub max_duration: Option<Duration>,
+    /// Fix #7: Relay copy buffer size in bytes (default 64 KB).
+    pub buffer_size: usize,
+    /// Fix #8: Per read/write operation timeout. If a single read or write
+    /// stalls for longer than this, the relay is torn down. `None` disables it.
+    pub rw_timeout: Option<Duration>,
+}
+
+impl Default for TunnelPolicy {
+    fn default() -> Self {
+        Self {
+            idle_timeout: None,
+            max_duration: None,
+            buffer_size: DEFAULT_RELAY_BUFFER_SIZE,
+            rw_timeout: None,
+        }
+    }
 }
 
 impl TunnelPolicy {
@@ -23,6 +42,9 @@ impl TunnelPolicy {
                 .then(|| Duration::from_secs(config.idle_timeout)),
             max_duration: (config.max_connection_duration > 0)
                 .then(|| Duration::from_secs(config.max_connection_duration)),
+            buffer_size: config.relay_buffer_size,
+            rw_timeout: (config.read_write_timeout > 0)
+                .then(|| Duration::from_secs(config.read_write_timeout)),
         }
     }
 }
@@ -161,17 +183,23 @@ where
     let (a_read, a_write) = split(a);
     let (b_read, b_write) = split(b);
 
+    // Fix #7: pass configurable buffer_size.
+    // Fix #8: pass configurable rw_timeout.
     let mut a_to_b = tokio::spawn(copy_one_way(
         a_read,
         b_write,
         cancel.clone(),
         last_activity.clone(),
+        policy.buffer_size,
+        policy.rw_timeout,
     ));
     let mut b_to_a = tokio::spawn(copy_one_way(
         b_read,
         a_write,
         cancel.clone(),
         last_activity.clone(),
+        policy.buffer_size,
+        policy.rw_timeout,
     ));
 
     let mut a_to_b_done = None;
@@ -250,12 +278,15 @@ async fn copy_one_way<R, W>(
     mut writer: W,
     cancel: CancellationToken,
     last_activity: Arc<Mutex<Instant>>,
+    buffer_size: usize,
+    rw_timeout: Option<Duration>,
 ) -> io::Result<u64>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut buf = [0u8; 8192];
+    // Fix #7: Use a heap-allocated buffer sized from config (default 64 KB).
+    let mut buf = vec![0u8; buffer_size];
     let mut transferred = 0u64;
 
     loop {
@@ -263,14 +294,22 @@ where
             _ = cancel.cancelled() => {
                 return Ok(transferred);
             }
-            read_result = reader.read(&mut buf) => {
-                let read = read_result?;
+            read_result = maybe_timeout(rw_timeout, reader.read(&mut buf)) => {
+                // Fix #8: Unwrap the optional timeout layer.
+                let read = read_result
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "read timed out"))??;
                 if read == 0 {
-                    writer.shutdown().await?;
+                    // Fix #8: Also apply timeout to the shutdown write.
+                    maybe_timeout(rw_timeout, writer.shutdown())
+                        .await
+                        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "shutdown timed out"))??;
                     return Ok(transferred);
                 }
 
-                writer.write_all(&buf[..read]).await?;
+                // Fix #8: Apply timeout to the write as well.
+                maybe_timeout(rw_timeout, writer.write_all(&buf[..read]))
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "write timed out"))??;
                 transferred += read as u64;
                 *last_activity.lock().await = Instant::now();
             }
@@ -278,13 +317,24 @@ where
     }
 }
 
+/// Run `fut`, wrapping it in `tokio::time::timeout` only when a duration is given.
+async fn maybe_timeout<F, T>(
+    duration: Option<Duration>,
+    fut: F,
+) -> Result<T, tokio::time::error::Elapsed>
+where
+    F: Future<Output = T>,
+{
+    match duration {
+        Some(d) => tokio::time::timeout(d, fut).await,
+        None => Ok(fut.await),
+    }
+}
+
 fn flatten_join(result: Result<io::Result<u64>, tokio::task::JoinError>) -> io::Result<u64> {
     match result {
         Ok(inner) => inner,
-        Err(err) => Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("relay task join error: {}", err),
-        )),
+        Err(err) => Err(io::Error::other(format!("relay task join error: {}", err))),
     }
 }
 
@@ -332,6 +382,7 @@ mod tests {
             TunnelPolicy {
                 idle_timeout: Some(Duration::from_millis(100)),
                 max_duration: None,
+                ..TunnelPolicy::default()
             },
         )
         .await
@@ -352,6 +403,7 @@ mod tests {
                 TunnelPolicy {
                     idle_timeout: None,
                     max_duration: Some(Duration::from_millis(120)),
+                    ..TunnelPolicy::default()
                 },
             )
             .await
@@ -381,6 +433,7 @@ mod tests {
             TunnelPolicy {
                 idle_timeout: Some(Duration::from_millis(100)),
                 max_duration: None,
+                ..TunnelPolicy::default()
             },
         );
 
@@ -397,6 +450,7 @@ mod tests {
             TunnelPolicy {
                 idle_timeout: None,
                 max_duration: Some(Duration::from_millis(100)),
+                ..TunnelPolicy::default()
             },
         );
 

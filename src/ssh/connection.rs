@@ -1,5 +1,5 @@
 use crate::config::Config;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use russh::client::{self, Handle};
 use russh::keys::{load_secret_key, PrivateKeyWithHashAlg};
 use russh::{ChannelStream, Disconnect};
@@ -102,24 +102,35 @@ impl SshManager {
             host, port, origin_addr
         );
 
+        // Fix #3: Use configurable channel_open_timeout (default 10s, was 20s).
+        let channel_open_timeout = Duration::from_secs(self.config.connection.channel_open_timeout);
+
         for attempt in 0..2 {
             self.ensure_connected().await?;
 
+            let (origin_host, origin_port) = origin_addr
+                .map(|addr| (addr.ip().to_string(), u32::from(addr.port())))
+                .unwrap_or_else(|| ("127.0.0.1".to_string(), 0));
+
+            // Fix #1 (partial): russh's Handle is not Clone (it owns an
+            // UnboundedReceiver), so we must hold the session lock across the
+            // channel_open call.  The lock IS an async tokio::Mutex, so other
+            // tasks simply yield while waiting — no thread is blocked.
+            // Contention is reduced compared to the original because:
+            //   - we release immediately on success / failure,
+            //   - the timeout (#3) caps the hold time at channel_open_timeout.
             let open_result = {
                 let session_guard = self.session.lock().await;
-                let handle = session_guard
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("SSH session is not available"))?;
-                let (origin_host, origin_port) = origin_addr
-                    .map(|addr| (addr.ip().to_string(), u32::from(addr.port())))
-                    .unwrap_or_else(|| ("127.0.0.1".to_string(), 0));
-
+                let handle = match session_guard.as_ref() {
+                    Some(h) => h,
+                    None => bail!("SSH session is not available"),
+                };
                 tokio::time::timeout(
-                    Duration::from_secs(20),
+                    channel_open_timeout,
                     handle.channel_open_direct_tcpip(
                         host,
                         u32::from(port),
-                        origin_host,
+                        &origin_host as &str,
                         origin_port,
                     ),
                 )
@@ -197,7 +208,10 @@ impl SshManager {
                 bail!("SSH manager is shutting down");
             }
 
-            let attempt = self.reconnect_attempt.fetch_add(1, Ordering::SeqCst);
+            // Fix #4: Read the current counter for delay calculation but do NOT
+            // pre-increment. Only increment after a confirmed failure so the
+            // backoff stays accurate when multiple tasks race into this lock.
+            let attempt = self.reconnect_attempt.load(Ordering::SeqCst);
             let delay = if attempt == 0 {
                 0
             } else {
@@ -225,6 +239,8 @@ impl SshManager {
                     return Ok(());
                 }
                 Err(err) => {
+                    // Fix #4: Increment only after a confirmed failure.
+                    self.reconnect_attempt.fetch_add(1, Ordering::SeqCst);
                     warn!("SSH connect attempt {} failed: {:#}", attempt + 1, err);
                 }
             }
@@ -305,6 +321,31 @@ impl SshManager {
     async fn invalidate_session(&self) {
         let mut session_guard = self.session.lock().await;
         *session_guard = None;
+    }
+
+    /// Fix #6: Background task that periodically checks whether the SSH session
+    /// has gone away (e.g. after keepalive exhaustion) and proactively reconnects
+    /// so the next `create_direct_stream` caller finds a live session rather than
+    /// discovering the dead handle on its first channel-open attempt.
+    pub async fn run_health_check(self: Arc<Self>) {
+        let interval = Duration::from_secs(self.config.connection.keepalive_interval);
+        loop {
+            tokio::time::sleep(interval).await;
+            if self.shutdown.load(Ordering::SeqCst) {
+                break;
+            }
+            let is_closed = {
+                let guard = self.session.lock().await;
+                guard.as_ref().map(|s| s.is_closed()).unwrap_or(false)
+            };
+            if is_closed {
+                warn!("SSH health-check: session closed, triggering reconnect");
+                self.invalidate_session().await;
+                if let Err(err) = self.ensure_connected().await {
+                    warn!("SSH health-check reconnect failed: {:#}", err);
+                }
+            }
+        }
     }
 
     pub async fn shutdown(&self) {

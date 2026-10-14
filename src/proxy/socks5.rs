@@ -1,14 +1,15 @@
 use crate::proxy::routing::{RouteDecision, RoutingState};
 use crate::ssh::{BoxedIo, SshManager};
 use crate::utils::relay::{relay_bidirectional, TunnelPolicy};
-use crate::utils::tcp::tune_tcp_stream;
+use crate::utils::tcp::{tune_tcp_stream, tune_tcp_stream_with_buffers};
 use anyhow::{bail, Context, Result};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::broadcast;
-use tracing::{debug, error, info};
+use tokio::sync::{broadcast, Semaphore};
+use tracing::{debug, error, info, warn};
 
 const SOCKS5_VERSION: u8 = 5;
 const NO_AUTH: u8 = 0;
@@ -17,28 +18,45 @@ const ATYP_IPV4: u8 = 1;
 const ATYP_DOMAIN: u8 = 3;
 const ATYP_IPV6: u8 = 4;
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     listener: TcpListener,
     manager: Arc<SshManager>,
     routing_state: Arc<RoutingState>,
     mut shutdown_rx: broadcast::Receiver<()>,
     tunnel_policy: TunnelPolicy,
+    connect_timeout: Duration,
+    handshake_timeout: Duration,
+    tcp_buf_size: usize,
+    max_connections: usize,
 ) -> Result<()> {
     let local_addr = listener
         .local_addr()
         .context("Failed to inspect SOCKS5 listener address")?;
     info!("SOCKS5 proxy listening on {}", local_addr);
 
+    // Fix #5: Semaphore limits concurrent connections to prevent resource exhaustion.
+    let semaphore = Arc::new(Semaphore::new(max_connections));
+
     loop {
         tokio::select! {
             accept_result = listener.accept() => {
                 match accept_result {
                     Ok((socket, addr)) => {
+                        // Fix #5: Drop connection if at the concurrency limit.
+                        let permit = match semaphore.clone().try_acquire_owned() {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                warn!("SOCKS5 max_connections ({}) reached, dropping {}", max_connections, addr);
+                                continue;
+                            }
+                        };
                         let manager = manager.clone();
                         let routing_state = routing_state.clone();
-                        let tunnel_policy = tunnel_policy;
                         tokio::spawn(async move {
-                            if let Err(err) = handle_client(socket, addr, manager, routing_state, tunnel_policy).await {
+                            // Permit is held for the lifetime of the connection.
+                            let _permit = permit;
+                            if let Err(err) = handle_client(socket, addr, manager, routing_state, tunnel_policy, connect_timeout, handshake_timeout, tcp_buf_size).await {
                                 debug!("SOCKS5 connection {} failed: {:#}", addr, err);
                             }
                         });
@@ -56,21 +74,45 @@ pub async fn run(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_client(
     client: TcpStream,
     peer_addr: SocketAddr,
     manager: Arc<SshManager>,
     routing_state: Arc<RoutingState>,
     tunnel_policy: TunnelPolicy,
+    connect_timeout: Duration,
+    handshake_timeout: Duration,
+    tcp_buf_size: usize,
 ) -> Result<()> {
     let mut client = client;
     tune_tcp_stream(&client);
 
-    negotiate(&mut client).await?;
-    let (host, port) = read_connect_request(&mut client).await?;
+    // Fix #9: Wrap the entire SOCKS5 handshake in a timeout so a slow or
+    // malicious client cannot hold the connection open indefinitely.
+    tokio::time::timeout(handshake_timeout, async { negotiate(&mut client).await })
+        .await
+        .context("SOCKS5 handshake timed out")?
+        .context("SOCKS5 negotiation failed")?;
+
+    let (host, port) = tokio::time::timeout(handshake_timeout, async {
+        read_connect_request(&mut client).await
+    })
+    .await
+    .context("SOCKS5 request read timed out")?
+    .context("SOCKS5 request read failed")?;
+
     debug!("SOCKS5 CONNECT {}:{} from {}", host, port, peer_addr);
 
-    let target = connect_target(&manager, &routing_state, &host, port).await?;
+    let target = connect_target(
+        &manager,
+        &routing_state,
+        &host,
+        port,
+        connect_timeout,
+        tcp_buf_size,
+    )
+    .await?;
     client
         .write_all(&[SOCKS5_VERSION, 0x00, 0x00, ATYP_IPV4, 0, 0, 0, 0, 0, 0])
         .await
@@ -182,18 +224,33 @@ async fn connect_target(
     routing_state: &RoutingState,
     host: &str,
     port: u16,
+    connect_timeout: Duration,
+    tcp_buf_size: usize,
 ) -> Result<BoxedIo> {
     match routing_state.decide(host) {
         RouteDecision::Direct => {
-            debug!("SOCKS5 connecting directly to {}:{} (mode={})", host, port, routing_state.mode().as_str());
-            let stream = TcpStream::connect((host, port))
+            debug!(
+                "SOCKS5 connecting directly to {}:{} (mode={})",
+                host,
+                port,
+                routing_state.mode().as_str()
+            );
+            // Fix #2: Wrap direct TCP connect with a configurable timeout.
+            let stream = tokio::time::timeout(connect_timeout, TcpStream::connect((host, port)))
                 .await
+                .with_context(|| format!("Timed out connecting directly to {}:{}", host, port))?
                 .with_context(|| format!("Failed to connect directly to {}:{}", host, port))?;
-            tune_tcp_stream(&stream);
+            // Fix #11: Apply socket buffer tuning for relay streams.
+            tune_tcp_stream_with_buffers(&stream, tcp_buf_size);
             Ok(BoxedIo::new(stream))
         }
         RouteDecision::Tunnel => {
-            debug!("SOCKS5 connecting via SSH tunnel to {}:{} (mode={})", host, port, routing_state.mode().as_str());
+            debug!(
+                "SOCKS5 connecting via SSH tunnel to {}:{} (mode={})",
+                host,
+                port,
+                routing_state.mode().as_str()
+            );
             manager
                 .create_direct_stream(host, port, None)
                 .await

@@ -8,6 +8,7 @@ mod utils;
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 use proxy::routing::RoutingState;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
@@ -162,29 +163,58 @@ async fn run_proxy(cli: Cli) -> Result<()> {
 
     tracing::info!("Starting ssh-proxy");
     tracing::info!("SSH: {}:{}", config.ssh.host, config.ssh.port);
-    tracing::info!("SOCKS5 proxy: 127.0.0.1:{}", config.proxy.socks5_port);
-    tracing::info!("HTTP proxy: 127.0.0.1:{}", config.proxy.http_port);
+    tracing::info!(
+        "SOCKS5 proxy: {}",
+        format_bind_addr(&config.proxy.bind_host, config.proxy.socks5_port)
+    );
+    tracing::info!(
+        "HTTP proxy: {}",
+        format_bind_addr(&config.proxy.bind_host, config.proxy.http_port)
+    );
     tracing::info!("Proxy mode: {}", config.proxy.mode.as_str());
 
     let (shutdown_tx, _) = broadcast::channel::<()>(1);
     let config = Arc::new(config);
     let tunnel_policy = utils::relay::TunnelPolicy::from_connection(&config.connection);
+    let connect_timeout = std::time::Duration::from_secs(config.connection.connect_timeout);
+    let handshake_timeout = connect_timeout; // reuse same value for SOCKS5 handshake
+    let tcp_buf_size = config.connection.tcp_buffer_size;
+    let max_connections = config.connection.max_connections;
 
     let routing_state = Arc::new(RoutingState::new(&config.proxy));
     let ssh_manager = Arc::new(ssh::SshManager::new(config.clone()));
 
-    let socks5_listener = bind_listener(config.proxy.socks5_port, "SOCKS5").await?;
-    let http_listener = bind_listener(config.proxy.http_port, "HTTP").await?;
+    let socks5_listener =
+        bind_listener(&config.proxy.bind_host, config.proxy.socks5_port, "SOCKS5").await?;
+    let http_listener =
+        bind_listener(&config.proxy.bind_host, config.proxy.http_port, "HTTP").await?;
 
     ssh_manager.connect().await?;
+
+    // Fix #6: Background health-check task monitors the SSH session and
+    // proactively reconnects when keepalive failures close it.
+    let _health_task = {
+        let manager = ssh_manager.clone();
+        tokio::spawn(async move { manager.run_health_check().await })
+    };
 
     let mut socks5_task = {
         let manager = ssh_manager.clone();
         let routing_state = routing_state.clone();
         let shutdown_rx = shutdown_tx.subscribe();
         tokio::spawn(async move {
-            proxy::socks5::run(socks5_listener, manager, routing_state, shutdown_rx, tunnel_policy)
-                .await
+            proxy::socks5::run(
+                socks5_listener,
+                manager,
+                routing_state,
+                shutdown_rx,
+                tunnel_policy,
+                connect_timeout,
+                handshake_timeout,
+                tcp_buf_size,
+                max_connections,
+            )
+            .await
         })
     };
 
@@ -193,8 +223,17 @@ async fn run_proxy(cli: Cli) -> Result<()> {
         let routing_state = routing_state.clone();
         let shutdown_rx = shutdown_tx.subscribe();
         tokio::spawn(async move {
-            proxy::http::run(http_listener, manager, routing_state, shutdown_rx, tunnel_policy)
-                .await
+            proxy::http::run(
+                http_listener,
+                manager,
+                routing_state,
+                shutdown_rx,
+                tunnel_policy,
+                connect_timeout,
+                tcp_buf_size,
+                max_connections,
+            )
+            .await
         })
     };
 
@@ -327,8 +366,16 @@ fn merge_shutdown_result(current: &mut Result<()>, next: Result<()>) {
     }
 }
 
-async fn bind_listener(port: u16, name: &str) -> Result<TcpListener> {
-    TcpListener::bind(format!("127.0.0.1:{port}"))
+async fn bind_listener(host: &str, port: u16, name: &str) -> Result<TcpListener> {
+    let bind_addr = format_bind_addr(host, port);
+    TcpListener::bind(bind_addr.as_str())
         .await
-        .with_context(|| format!("Failed to bind {name} proxy on port {port}"))
+        .with_context(|| format!("Failed to bind {name} proxy on {bind_addr}"))
+}
+
+fn format_bind_addr(host: &str, port: u16) -> String {
+    match host.parse::<IpAddr>() {
+        Ok(ip) => SocketAddr::new(ip, port).to_string(),
+        Err(_) => format!("{host}:{port}"),
+    }
 }

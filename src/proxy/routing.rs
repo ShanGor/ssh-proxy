@@ -36,14 +36,26 @@ impl RoutingState {
             return RouteDecision::Direct;
         }
 
-        if self.no_proxy_rules.iter().any(|rule| rule.matches(host)) {
+        // Fix #12: Lowercase exactly once here, then use matches_lowercase for
+        // every rule check so we avoid O(n) repeated to_lowercase() allocations.
+        let host_lower = host.to_lowercase();
+
+        if self
+            .no_proxy_rules
+            .iter()
+            .any(|rule| rule.matches_lowercase(&host_lower))
+        {
             return RouteDecision::Direct;
         }
 
         match mode {
             ProxyMode::Global => RouteDecision::Tunnel,
             ProxyMode::Rules => {
-                if self.tunnel_rules.iter().any(|rule| rule.matches(host)) {
+                if self
+                    .tunnel_rules
+                    .iter()
+                    .any(|rule| rule.matches_lowercase(&host_lower))
+                {
                     RouteDecision::Tunnel
                 } else {
                     RouteDecision::Direct
@@ -78,6 +90,7 @@ mod tests {
 
     fn routing_state(mode: ProxyMode, no_proxy: &[&str], tunnel_rules: &[&str]) -> RoutingState {
         RoutingState::new(&ProxyConfig {
+            bind_host: "127.0.0.1".to_string(),
             socks5_port: 1080,
             http_port: 8080,
             mode,

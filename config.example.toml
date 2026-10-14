@@ -8,6 +8,8 @@ private_key = "~/.ssh/id_rsa"
 # password = "your_password"
 
 [proxy]
+# Bind host for both proxy listeners. Use "0.0.0.0" to accept connections on all IPv4 interfaces.
+bind_host = "127.0.0.1"
 socks5_port = 1080
 http_port = 8080
 
@@ -54,8 +56,34 @@ bind = "127.0.0.1:9090"
 #   POST /mode/direct       -> switch to direct mode
 
 [connection]
-keepalive_interval = 30      # 秒
-reconnect_base_delay = 1     # 秒
-reconnect_max_delay = 60     # 秒
-idle_timeout = 0             # 空闲超时，0 表示禁用
-max_connection_duration = 0  # 最大连接时长，0 表示无限制
+keepalive_interval = 30      # SSH keepalive ping interval (seconds)
+reconnect_base_delay = 1     # Initial reconnect backoff (seconds)
+reconnect_max_delay = 60     # Maximum reconnect backoff (seconds)
+idle_timeout = 120             # Close relay after this many seconds of inactivity; 0 = disabled
+max_connection_duration = 0  # Hard cap on relay lifetime (seconds); 0 = unlimited
+
+# Timeout (seconds) for establishing a direct TCP connection to a target host.
+# Prevents indefinite hangs when a host is unreachable or behind a firewall blackhole.
+connect_timeout = 10
+
+# Timeout (seconds) for opening a new SSH channel (direct-tcpip).
+# Lower than the old hardcoded 20 s to fail faster and trigger reconnect sooner.
+channel_open_timeout = 10
+
+# Maximum simultaneous proxy connections accepted (HTTP and SOCKS5 each).
+# Excess connections are dropped immediately to prevent memory exhaustion.
+max_connections = 1000
+
+# Relay copy buffer size in bytes. Larger buffers reduce syscall overhead for
+# bulk transfers (e.g. file downloads, streaming). Default: 65536 (64 KB).
+relay_buffer_size = 65536
+
+# Per-read/write operation timeout in the relay loop (seconds).
+# Tears down a connection if a single read or write stalls longer than this.
+# Set to 0 to disable (not recommended on untrusted networks).
+read_write_timeout = 600
+
+# Socket receive/send buffer size (SO_RCVBUF / SO_SNDBUF) for direct TCP relay
+# streams, in bytes. Larger buffers improve throughput on high-bandwidth links.
+# Set to 0 to use the OS default.
+tcp_buffer_size = 262144

@@ -26,6 +26,7 @@
 |------|------|--------|
 | SOCKS5 代理 | 在本地端口提供 SOCKS5 代理服务 | P0 |
 | HTTP 代理 | 在本地端口提供 HTTP 代理服务 | P0 |
+| 代理监听地址 | 可配置 SOCKS5 和 HTTP 代理绑定的主机地址，默认仅监听本机回环地址 | P1 |
 | HTTPS 支持 | HTTP 代理通过 CONNECT 方法支持 HTTPS | P0 |
 | SSH 连接管理 | 建立、维护、重连 SSH 连接 | P0 |
 | 配置管理 | 支持配置文件和命令行参数 | P1 |
@@ -202,6 +203,13 @@ enum ConnectionState {
 - **支持普通 HTTP 请求转发**
 - 正确处理 HTTP 头部解析
 
+#### 4.2.3 代理监听地址
+
+- `[proxy].bind_host` 配置 SOCKS5 和 HTTP 代理共同绑定的主机地址
+- 默认值为 `127.0.0.1`，保持代理仅供本机使用
+- 配置为 `0.0.0.0` 时，代理监听所有 IPv4 网络接口，可供局域网内其他主机连接
+- 控制 API 仍由 `[control].bind` 单独配置
+
 ### 4.3 长连接处理
 
 #### 4.3.1 问题分析
@@ -251,6 +259,7 @@ private_key = "~/.ssh/id_rsa"
 # password = "password"
 
 [proxy]
+bind_host = "127.0.0.1"
 socks5_port = 1080
 http_port = 8080
 
@@ -512,7 +521,7 @@ Client                    ssh-proxy                    Target Server
 | 依赖 | 版本 | 用途 |
 |------|------|------|
 | tokio | 1.x | 异步运行时 |
-| ssh2 | 0.9 | SSH 连接 |
+| russh | 0.59 | SSH 连接（纯 Rust，异步原生，性能优于 ssh2） |
 | tracing | 0.1 | 日志 |
 | tracing-subscriber | 0.3 | 日志订阅 |
 | clap | 4.x | 命令行参数 |

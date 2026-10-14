@@ -145,7 +145,7 @@ fn decode_utf16le(bytes: &[u8]) -> Result<String> {
     let bytes = bytes.strip_prefix(&[0xFF, 0xFE]).unwrap_or(bytes);
 
     anyhow::ensure!(
-        bytes.len() % 2 == 0,
+        bytes.len().is_multiple_of(2),
         "UTF-16 data has an odd byte count ({})",
         bytes.len()
     );

@@ -42,6 +42,7 @@ private_key = "~/.ssh/id_rsa"
 # password = "your_password"
 
 [proxy]
+bind_host = "127.0.0.1" # set to "0.0.0.0" to allow LAN clients
 socks5_port = 1080
 http_port = 8080
 mode = "global"       # global | rules | direct
@@ -69,6 +70,12 @@ reconnect_max_delay = 60
 idle_timeout = 0
 max_connection_duration = 0
 ```
+
+The SOCKS5 and HTTP listeners use the same `proxy.bind_host`. To let other
+machines on your LAN connect, set it to `"0.0.0.0"`, restart `ssh-proxy`, and
+point clients at this machine's LAN IP, for example `192.168.1.20:1080` for
+SOCKS5 or `192.168.1.20:8080` for HTTP. The proxy has no client authentication,
+so only expose it to networks you trust.
 
 ## Routing Modes
 

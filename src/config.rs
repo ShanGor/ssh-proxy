@@ -45,6 +45,8 @@ impl Default for SshConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProxyConfig {
+    #[serde(default = "default_proxy_bind_host", alias = "host")]
+    pub bind_host: String,
     #[serde(default = "default_socks5_port")]
     pub socks5_port: u16,
     #[serde(default = "default_http_port")]
@@ -55,6 +57,10 @@ pub struct ProxyConfig {
     pub no_proxy: Vec<String>,
     #[serde(default)]
     pub tunnel_rules: Vec<String>,
+}
+
+fn default_proxy_bind_host() -> String {
+    "127.0.0.1".to_string()
 }
 
 fn default_socks5_port() -> u16 {
@@ -68,6 +74,7 @@ fn default_http_port() -> u16 {
 impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
+            bind_host: default_proxy_bind_host(),
             socks5_port: 1080,
             http_port: 8080,
             mode: ProxyMode::default(),
@@ -133,6 +140,18 @@ pub struct ConnectionConfig {
     pub idle_timeout: u64,
     #[serde(default)]
     pub max_connection_duration: u64,
+    #[serde(default = "default_connect_timeout")]
+    pub connect_timeout: u64,
+    #[serde(default = "default_channel_open_timeout")]
+    pub channel_open_timeout: u64,
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
+    #[serde(default = "default_relay_buffer_size")]
+    pub relay_buffer_size: usize,
+    #[serde(default = "default_read_write_timeout")]
+    pub read_write_timeout: u64,
+    #[serde(default = "default_tcp_buffer_size")]
+    pub tcp_buffer_size: usize,
 }
 
 fn default_keepalive_interval() -> u64 {
@@ -147,6 +166,30 @@ fn default_reconnect_max_delay() -> u64 {
     60
 }
 
+fn default_connect_timeout() -> u64 {
+    10
+}
+
+fn default_channel_open_timeout() -> u64 {
+    10
+}
+
+fn default_max_connections() -> usize {
+    1000
+}
+
+fn default_relay_buffer_size() -> usize {
+    65536
+}
+
+fn default_read_write_timeout() -> u64 {
+    60
+}
+
+fn default_tcp_buffer_size() -> usize {
+    262144
+}
+
 impl Default for ConnectionConfig {
     fn default() -> Self {
         Self {
@@ -155,6 +198,12 @@ impl Default for ConnectionConfig {
             reconnect_max_delay: 60,
             idle_timeout: 0,
             max_connection_duration: 0,
+            connect_timeout: 10,
+            channel_open_timeout: 10,
+            max_connections: 1000,
+            relay_buffer_size: 65536,
+            read_write_timeout: 60,
+            tcp_buffer_size: 262144,
         }
     }
 }
@@ -216,8 +265,8 @@ impl HostRule {
             return None;
         }
 
-        if pattern.starts_with("*.") {
-            let suffix = pattern[2..].to_lowercase();
+        if let Some(stripped) = pattern.strip_prefix("*.") {
+            let suffix = stripped.to_lowercase();
             Some(HostRule::DomainSuffix(suffix))
         } else if pattern.ends_with(".*") {
             let prefix = pattern[..pattern.len() - 1].to_string();
@@ -229,22 +278,33 @@ impl HostRule {
         }
     }
 
-    pub fn matches(&self, host: &str) -> bool {
+    /// Match against a host that has already been lowercased by the caller.
+    /// Prefer this over `matches` when checking many rules against the same host
+    /// to avoid repeated allocations from `to_lowercase()`.
+    pub fn matches_lowercase(&self, host_lower: &str) -> bool {
         match self {
-            HostRule::Exact(pattern) => host.to_lowercase() == *pattern,
+            HostRule::Exact(pattern) => host_lower == pattern.as_str(),
+            // Fix #12: suffix is already stored lowercase (see `parse`);
+            // host_lower was lowercased once by the caller — no extra alloc here.
             HostRule::DomainSuffix(suffix) => {
-                let host_lower = host.to_lowercase();
-                host_lower == *suffix || host_lower.ends_with(&format!(".{}", suffix))
+                host_lower == suffix.as_str() || host_lower.ends_with(&format!(".{}", suffix))
             }
-            HostRule::IpPrefix(prefix) => host.starts_with(prefix),
+            HostRule::IpPrefix(prefix) => host_lower.starts_with(prefix.as_str()),
             HostRule::Cidr(network) => {
-                if let Ok(ip) = host.parse::<IpAddr>() {
+                if let Ok(ip) = host_lower.parse::<IpAddr>() {
                     network.contains(&ip)
                 } else {
                     false
                 }
             }
         }
+    }
+
+    /// Convenience wrapper that lowercases `host` itself.
+    /// Prefer `matches_lowercase` when iterating many rules over the same host.
+    #[allow(dead_code)]
+    pub fn matches(&self, host: &str) -> bool {
+        self.matches_lowercase(&host.to_lowercase())
     }
 }
 

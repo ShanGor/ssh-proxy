@@ -5,6 +5,9 @@ use tracing::warn;
 
 const TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(60);
 
+/// Tune a TCP stream for proxy use:
+/// - `TCP_NODELAY`: reduces latency for interactive/pipelined traffic.
+/// - TCP keepalive: detects dead peers on established connections.
 pub fn tune_tcp_stream(stream: &TcpStream) {
     if let Err(err) = stream.set_nodelay(true) {
         warn!("Failed to enable TCP_NODELAY: {}", err);
@@ -13,6 +16,25 @@ pub fn tune_tcp_stream(stream: &TcpStream) {
     let keepalive = tcp_keepalive();
     if let Err(err) = SockRef::from(stream).set_tcp_keepalive(&keepalive) {
         warn!("Failed to enable TCP keepalive: {}", err);
+    }
+}
+
+/// Fix #11: Variant that additionally sets `SO_RCVBUF` and `SO_SNDBUF` for
+/// relay streams where larger socket buffers improve throughput on
+/// high-bandwidth or high-latency links.  Pass `buf_size = 0` to skip.
+pub fn tune_tcp_stream_with_buffers(stream: &TcpStream, buf_size: usize) {
+    tune_tcp_stream(stream);
+
+    if buf_size == 0 {
+        return;
+    }
+
+    let sock = SockRef::from(stream);
+    if let Err(err) = sock.set_recv_buffer_size(buf_size) {
+        warn!("Failed to set SO_RCVBUF to {}: {}", buf_size, err);
+    }
+    if let Err(err) = sock.set_send_buffer_size(buf_size) {
+        warn!("Failed to set SO_SNDBUF to {}: {}", buf_size, err);
     }
 }
 
